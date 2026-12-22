@@ -34,6 +34,14 @@ type StreamEvent struct {
 	ToolName   string // tool_use_start
 	StopReason string // message_delta
 	Usage      Usage  // message_start / message_delta
+	// ToolIndex is the provider-assigned tool_calls[] index, carried on
+	// SEToolUseStart and SEToolInputJSON so an argument fragment is folded into
+	// the call it belongs to rather than whichever call started last. Only the
+	// OpenAI Chat Completions adapter populates it (that wire format indexes
+	// parallel calls); elsewhere it is 0 and consumers fall back to the most
+	// recently started call, which is correct for the strictly sequential
+	// content-block protocols (Anthropic, the Responses API).
+	ToolIndex int
 }
 
 // Format selects the wire protocol of a Provider.

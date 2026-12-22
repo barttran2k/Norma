@@ -12,6 +12,10 @@ import (
 type Accumulator struct {
 	blocks     []ContentBlock
 	toolInputs []*strings.Builder
+	// toolPos maps a provider tool_calls[] index to its slot in toolInputs, so
+	// argument fragments are folded into the call they belong to even when the
+	// provider starts every parallel call before streaming any arguments.
+	toolPos    map[int]int
 	textBuf    *strings.Builder
 	thinkBuf   *strings.Builder
 	thinkSig   string // signature for the current thinking block
@@ -46,8 +50,17 @@ func (a *Accumulator) Add(ev StreamEvent) {
 		a.flushThinking()
 		a.blocks = append(a.blocks, ContentBlock{Type: BlockToolUse, ID: ev.ToolID, Name: ev.ToolName})
 		a.toolInputs = append(a.toolInputs, &strings.Builder{})
+		if a.toolPos == nil {
+			a.toolPos = map[int]int{}
+		}
+		a.toolPos[ev.ToolIndex] = len(a.toolInputs) - 1
 	case SEToolInputJSON:
-		if n := len(a.toolInputs); n > 0 {
+		// Prefer the provider's index; adapters that do not set one leave it 0,
+		// which for them means "the call in flight" — the fallback covers that
+		// and an index we never saw start.
+		if pos, ok := a.toolPos[ev.ToolIndex]; ok {
+			a.toolInputs[pos].WriteString(ev.Text)
+		} else if n := len(a.toolInputs); n > 0 {
 			a.toolInputs[n-1].WriteString(ev.Text)
 		}
 	case SEMessageDelta:

@@ -796,25 +796,76 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 	exec = newStreamExec(l)
 	acc := llm.NewAccumulator()
 
-	var building bool
-	var curID, curName string
-	var curInput strings.Builder
-	finalizeTool := func() bool { // false = consumer stopped
-		if !building {
-			return true
-		}
-		building = false
-		raw := strings.TrimSpace(curInput.String())
-		curInput.Reset()
+	// Tool calls in flight, in announcement order, plus a lookup by the
+	// provider's tool_calls[] index.
+	//
+	// Several calls are tracked at once because an indexing provider may
+	// announce every parallel call before it streams any arguments: an argument
+	// frame for index 0 can arrive after call 1 has started. Finalizing call 0
+	// the moment call 1 starts dispatched it with empty input ("{}") and then
+	// glued every later call's arguments onto the last one — the tool then saw
+	// `{"a":1}{"b":2}`, which jsonValid's brace counting accepts, and the schema
+	// gate rejected it with `invalid character '{' after top-level value`.
+	type pendingCall struct {
+		id, name string
+		input    strings.Builder
+	}
+	var pending []*pendingCall
+	byIndex := map[int]*pendingCall{}
+	// finalizeTool flushes every call in flight, in announcement order. For the
+	// strictly sequential content-block protocols (Anthropic, the Responses API)
+	// at most one is ever in flight, so behaviour there is unchanged.
+	dispatch := func(p *pendingCall) bool { // false = consumer stopped
+		raw := strings.TrimSpace(p.input.String())
 		if raw == "" || !jsonValid(raw) {
 			raw = "{}"
 		}
-		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: curID, Name: curName, Input: []byte(raw)}
+		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: p.id, Name: p.name, Input: []byte(raw)}
 		if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
 			return false
 		}
 		exec.add(block)
 		return exec.drain()
+	}
+	forget := func(p *pendingCall) {
+		for i, q := range byIndex {
+			if q == p {
+				delete(byIndex, i)
+			}
+		}
+	}
+	finalizeTool := func() bool { // false = consumer stopped
+		flush := pending
+		pending = nil
+		byIndex = map[int]*pendingCall{}
+		for _, p := range flush {
+			if !dispatch(p) {
+				return false
+			}
+		}
+		return true
+	}
+	// flushReadyTools dispatches the leading run of calls whose arguments have
+	// fully arrived and stops at the first one still streaming. This keeps
+	// FR-01.4 — a read-only call starts executing while the rest of the message
+	// is still streaming, because announcing the next call dispatches the
+	// finished one — without dispatching a call whose arguments have not been
+	// sent yet, which is exactly what an indexing gateway produces when it
+	// announces every parallel call up front. Stopping at the first unfinished
+	// call preserves announcement order for the emitted tool_use blocks.
+	flushReadyTools := func() bool {
+		for len(pending) > 0 {
+			p := pending[0]
+			if raw := strings.TrimSpace(p.input.String()); raw == "" || !jsonValid(raw) {
+				return true
+			}
+			pending = pending[1:]
+			forget(p)
+			if !dispatch(p) {
+				return false
+			}
+		}
+		return true
 	}
 
 	for ev, e := range l.deps.CallModel(l.ctx, req) {
@@ -823,13 +874,26 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			break
 		}
 		if ev.Type == llm.SEToolInputJSON {
-			if building {
-				curInput.WriteString(ev.Text)
+			// Route by the provider's index; adapters that do not set one leave
+			// it 0, which for them means "the call in flight" — the fallback to
+			// the most recently announced call covers that and an index we
+			// never saw start.
+			if p, ok := byIndex[ev.ToolIndex]; ok {
+				p.input.WriteString(ev.Text)
+			} else if n := len(pending); n > 0 {
+				pending[n-1].input.WriteString(ev.Text)
 			}
 			acc.Add(ev)
 			continue
 		}
-		if !finalizeTool() {
+		// A tool_use_start dispatches only the calls whose arguments already
+		// arrived: with an indexing provider the calls in flight may still be
+		// waiting for theirs, and finalizing them here sent them out empty.
+		if ev.Type == llm.SEToolUseStart {
+			if !flushReadyTools() {
+				return asst, exec, "", nil, true, false
+			}
+		} else if !finalizeTool() {
 			return asst, exec, "", nil, true, false
 		}
 		switch ev.Type {
@@ -842,7 +906,9 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 				return asst, exec, "", nil, true, false
 			}
 		case llm.SEToolUseStart:
-			curID, curName, building = ev.ToolID, ev.ToolName, true
+			p := &pendingCall{id: ev.ToolID, name: ev.ToolName}
+			pending = append(pending, p)
+			byIndex[ev.ToolIndex] = p
 		}
 		acc.Add(ev)
 	}
