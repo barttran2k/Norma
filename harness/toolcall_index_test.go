@@ -20,9 +20,11 @@ func recorder(name string, mu *sync.Mutex, got map[string]string) tool.CoreTool 
 			"properties": map[string]any{"arg": map[string]any{"type": "string"}},
 			"required":   []any{"arg"},
 		},
-		ReadOnly:    func(json.RawMessage) bool { return true },
-		Concurrent:  func(json.RawMessage) bool { return true },
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision { return permission.Allowed() },
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
 		Run: func(_ context.Context, in json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
 			mu.Lock()
 			got[name] = string(in)
@@ -141,5 +143,81 @@ func TestSequentialToolCallsWithoutIndexUnchanged(t *testing.T) {
 	}
 	if want := `{"arg":"one"}`; got["T1"] != want {
 		t.Errorf("T1 dispatched with %s, want %s", got["T1"], want)
+	}
+}
+
+// The production gateway announces parallel calls but stamps every frame with
+// the same tool_calls[] index (0), so routing by index alone collapses onto the
+// call that started last: its buffer received `{"id":3530}{"id":3535}{"command":...}`
+// while the two earlier calls went out as "{}". With a shared index carrying no
+// information, announcement order decides instead.
+func TestParallelToolCallsWithSharedIndex(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]string{}
+
+	turn := []llm.StreamEvent{
+		// Three calls announced, every frame stamped index 0.
+		{Type: llm.SEToolUseStart, ToolID: "c0", ToolName: "A", ToolIndex: 0},
+		{Type: llm.SEToolUseStart, ToolID: "c1", ToolName: "B", ToolIndex: 0},
+		{Type: llm.SEToolUseStart, ToolID: "c2", ToolName: "C", ToolIndex: 0},
+		{Type: llm.SEToolInputJSON, Text: `{"arg":"first"}`, ToolIndex: 0},
+		{Type: llm.SEToolInputJSON, Text: `{"arg":"second"}`, ToolIndex: 0},
+		{Type: llm.SEToolInputJSON, Text: `{"arg":"third"}`, ToolIndex: 0},
+		{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+		{Type: llm.SEMessageStop},
+	}
+	m := &scriptedModel{turns: [][]llm.StreamEvent{turn, textTurn("done")}}
+
+	in := QueryInput{
+		Messages:       []llm.Message{llm.UserText("go")},
+		Tools:          tool.NewRegistry(recorder("A", &mu, got), recorder("B", &mu, got), recorder("C", &mu, got)),
+		PermissionMode: permission.ModeBypass,
+		WorkingDir:     t.TempDir(),
+	}
+	drain(t, in, QueryDeps{CallModel: m.call})
+
+	mu.Lock()
+	defer mu.Unlock()
+	for name, want := range map[string]string{
+		"A": `{"arg":"first"}`, "B": `{"arg":"second"}`, "C": `{"arg":"third"}`,
+	} {
+		if got[name] != want {
+			t.Errorf("%s dispatched with %q, want %s", name, got[name], want)
+		}
+	}
+}
+
+// Fragmented arguments under a shared index must still fill one call at a time
+// rather than advancing mid-object.
+func TestSharedIndexFragmentedArgumentsFillOneCallAtATime(t *testing.T) {
+	var mu sync.Mutex
+	got := map[string]string{}
+
+	turn := []llm.StreamEvent{
+		{Type: llm.SEToolUseStart, ToolID: "c0", ToolName: "A", ToolIndex: 0},
+		{Type: llm.SEToolUseStart, ToolID: "c1", ToolName: "B", ToolIndex: 0},
+		{Type: llm.SEToolInputJSON, Text: `{"arg":`, ToolIndex: 0},
+		{Type: llm.SEToolInputJSON, Text: `"first"}`, ToolIndex: 0},
+		{Type: llm.SEToolInputJSON, Text: `{"arg":"second"}`, ToolIndex: 0},
+		{Type: llm.SEMessageDelta, StopReason: "tool_use"},
+		{Type: llm.SEMessageStop},
+	}
+	m := &scriptedModel{turns: [][]llm.StreamEvent{turn, textTurn("done")}}
+
+	in := QueryInput{
+		Messages:       []llm.Message{llm.UserText("go")},
+		Tools:          tool.NewRegistry(recorder("A", &mu, got), recorder("B", &mu, got)),
+		PermissionMode: permission.ModeBypass,
+		WorkingDir:     t.TempDir(),
+	}
+	drain(t, in, QueryDeps{CallModel: m.call})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if want := `{"arg":"first"}`; got["A"] != want {
+		t.Errorf("A dispatched with %q, want %s", got["A"], want)
+	}
+	if want := `{"arg":"second"}`; got["B"] != want {
+		t.Errorf("B dispatched with %q, want %s", got["B"], want)
 	}
 }

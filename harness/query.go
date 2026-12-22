@@ -812,6 +812,33 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 	}
 	var pending []*pendingCall
 	byIndex := map[int]*pendingCall{}
+	// idxCount counts how many calls claimed each index. A gateway that does not
+	// really index its parallel calls sends every frame with the same index
+	// (typically 0), so byIndex collapses onto the call that started last and
+	// every call's arguments glue onto it while the earlier ones go out empty.
+	// An index claimed by exactly one call in flight is trustworthy; a shared
+	// one carries no information and announcement order is used instead.
+	idxCount := map[int]int{}
+	complete := func(p *pendingCall) bool {
+		raw := strings.TrimSpace(p.input.String())
+		return raw != "" && jsonValid(raw)
+	}
+	// target picks the call an argument fragment belongs to.
+	target := func(idx int) *pendingCall {
+		if p, ok := byIndex[idx]; ok && idxCount[idx] == 1 && !complete(p) {
+			return p
+		}
+		// First call, in announcement order, still awaiting its arguments.
+		for _, p := range pending {
+			if !complete(p) {
+				return p
+			}
+		}
+		if n := len(pending); n > 0 {
+			return pending[n-1]
+		}
+		return nil
+	}
 	// finalizeTool flushes every call in flight, in announcement order. For the
 	// strictly sequential content-block protocols (Anthropic, the Responses API)
 	// at most one is ever in flight, so behaviour there is unchanged.
@@ -831,6 +858,9 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		for i, q := range byIndex {
 			if q == p {
 				delete(byIndex, i)
+				if idxCount[i]--; idxCount[i] <= 0 {
+					delete(idxCount, i)
+				}
 			}
 		}
 	}
@@ -838,6 +868,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 		flush := pending
 		pending = nil
 		byIndex = map[int]*pendingCall{}
+		idxCount = map[int]int{}
 		for _, p := range flush {
 			if !dispatch(p) {
 				return false
@@ -878,10 +909,8 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			// it 0, which for them means "the call in flight" — the fallback to
 			// the most recently announced call covers that and an index we
 			// never saw start.
-			if p, ok := byIndex[ev.ToolIndex]; ok {
+			if p := target(ev.ToolIndex); p != nil {
 				p.input.WriteString(ev.Text)
-			} else if n := len(pending); n > 0 {
-				pending[n-1].input.WriteString(ev.Text)
 			}
 			acc.Add(ev)
 			continue
@@ -909,6 +938,7 @@ func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exe
 			p := &pendingCall{id: ev.ToolID, name: ev.ToolName}
 			pending = append(pending, p)
 			byIndex[ev.ToolIndex] = p
+			idxCount[ev.ToolIndex]++
 		}
 		acc.Add(ev)
 	}
