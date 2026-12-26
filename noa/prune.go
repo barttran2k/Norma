@@ -169,9 +169,50 @@ func prune(io NodeIO, _ PipelineContext) NodeIO {
 	out = stripOrphanedToolCalls(out)
 	out = stripOrphanedToolResults(out)
 	out = stripOrphanedReasoning(out)
+	out = deferSummariesPastOpenExchanges(out)
 
 	io.Messages = out
 	return io
+}
+
+// deferSummariesPastOpenExchanges moves a summary that landed between a turn's
+// tool calls and their results to just after the last of those results.
+//
+// A block can cover only part of a parallel turn. Its summary is anchored at the
+// earliest covered message, which may then sit between the calls that stayed
+// visible and their results. The summary is a user message, so the results no
+// longer come immediately after the calls and Anthropic rejects the request
+// ("tool_use ids were found without tool_result blocks immediately after").
+//
+// Only calls whose result is still ahead count as open: a Compress call may
+// legitimately have no result here and must not hold a summary back forever.
+func deferSummariesPastOpenExchanges(msgs []CoreMessage) []CoreMessage {
+	resultAt := map[string]int{}
+	for i, m := range msgs {
+		if m.ContentType == CTToolResult && m.ToolCallID != "" {
+			resultAt[m.ToolCallID] = i
+		}
+	}
+	out := make([]CoreMessage, 0, len(msgs))
+	var held []CoreMessage
+	closesAt := -1 // index of the last result owed to a call seen so far
+	for i, m := range msgs {
+		if m.ContentType == CTToolCall {
+			if r, ok := resultAt[m.ToolCallID]; ok && r > closesAt {
+				closesAt = r
+			}
+		}
+		if i < closesAt && isRenderedSummaryMessage(m) {
+			held = append(held, m)
+			continue
+		}
+		out = append(out, m)
+		if i >= closesAt && len(held) > 0 {
+			out = append(out, held...)
+			held = nil
+		}
+	}
+	return append(out, held...)
 }
 
 // stripOrphanedToolCalls drops a tool call whose result is gone.
